@@ -1,26 +1,7 @@
 "use strict";
 
-// 발췌: 전북특별자치도_용담호 유입하전 수질조사 결과_20190630
-// https://www.data.go.kr/data/15059748/fileData.do
-// 각 행: [채수일, BOD mg/L, TOC mg/L, DO mg/L]
-const stations = {
-  jeongja: {
-    river: "정자천", station: "구암교",
-    values: [
-      ["2019-01-22", .3, .7, 15.0], ["2019-02-19", .4, .7, 13.4],
-      ["2019-03-11", .9, .9, 12.0], ["2019-04-08", .4, 1.0, 12.3],
-      ["2019-05-14", .3, 1.2, 10.6], ["2019-06-17", .3, 1.5, 9.2]
-    ]
-  },
-  juja: {
-    river: "주자천", station: "금성교",
-    values: [
-      ["2019-01-23", .3, .5, 15.3], ["2019-02-20", .2, .6, 13.5],
-      ["2019-03-12", .7, .6, 11.9], ["2019-04-09", .2, .7, 12.1],
-      ["2019-05-15", .2, 1.0, 7.8], ["2019-06-18", .2, 2.0, 8.8]
-    ]
-  }
-};
+// 관측값은 scripts/update_observations.py가 생성한 공식 자료 스냅샷에서 읽는다.
+let stations = {};
 
 const indicators = {
   bod: {
@@ -111,16 +92,27 @@ function chartMarkup(data, options = {}) {
 }
 
 function updateStations() {
-  const selected = stations[$("#river-select").value];
-  $("#station-select").replaceChildren(new Option(`${selected.station} · ${selected.river}`, $("#river-select").value));
+  const selected = Object.entries(stations).filter(([, station]) => station.riverId === $("#river-select").value);
+  $("#station-select").replaceChildren(...selected.map(([id, station]) => new Option(station.station, id)));
   updateData();
 }
 
 function updateData() {
   const station = stations[$("#station-select").value];
+  if (!station || station.values.length < 2) {
+    $("#metric-location").textContent = "조회 가능한 자료 없음";
+    $("#metric-value").textContent = "—";
+    $("#metric-date").textContent = "";
+    $("#metric-change").textContent = "";
+    $("#metric-context").textContent = "지점과 자료 기간을 다시 확인해 주세요.";
+    $("#data-chart").textContent = "조회 가능한 자료 없음";
+    $("#data-rows").textContent = "";
+    return;
+  }
   const key = $("#indicator-select").value;
   const indicator = indicators[key];
   const rows = station.values;
+  $("#filter-note").textContent = `${rows.length}회 채수 · 단위 mg/L`;
   const latest = rows[rows.length - 1], previous = rows[rows.length - 2];
   const value = latest[indicator.index], delta = value - previous[indicator.index];
   $("#metric-location").textContent = `${station.river} · ${station.station} · ${indicator.name}`;
@@ -130,8 +122,9 @@ function updateData() {
   $("#metric-context").textContent = indicator.interpretation;
   $("#data-chart-title").textContent = `${indicator.name} 월별 변화`;
   const chartData = rows.map((row, index) => ({ x: index, y: row[indicator.index], label: row[0] }));
-  $("#data-chart").innerHTML = chartMarkup(chartData, { labels: ["1월", "2월", "3월", "4월", "5월", "6월"], reference: indicator.reference, referenceLabel: `Ia 참고 ${indicator.comparator} ${indicator.reference}` });
-  $("#data-rows").innerHTML = rows.map(row => `<tr><td>${row[0]}</td><td>${station.station} (${station.river})</td><td>${indicator.name}</td><td>${fmt(row[indicator.index])} mg/L</td></tr>`).join("");
+  const labels = rows.map((row, index) => [0, 2, 4, 6, 8, 11].includes(index) ? row[0].slice(2, 7).replace("-", ".") : "");
+  $("#data-chart").innerHTML = chartMarkup(chartData, { labels, reference: indicator.reference, referenceLabel: `Ia 참고 ${indicator.comparator} ${indicator.reference}` });
+  $("#data-rows").innerHTML = [...rows].reverse().map(row => `<tr><td>${row[0]}</td><td>${station.station} (${station.river})</td><td>${indicator.name}</td><td>${fmt(row[indicator.index])} mg/L</td></tr>`).join("");
   $("#interpret-title").textContent = `${indicator.name} · ${indicator.full}`;
   $("#interpret-body").textContent = indicator.intro;
   const grade = gradeFor(key, value);
@@ -212,11 +205,45 @@ function bindSimulation() {
 }
 
 function renderHeroChart() {
-  const data = stations.jeongja.values.map((row, index) => ({ x: index, y: row[1] }));
-  $("#hero-chart").innerHTML = chartMarkup(data, { maxY: 1.1, labels: ["1월", "2월", "3월", "4월", "5월", "6월"] });
+  const station = stations["노량진"];
+  if (!station) return;
+  const data = station.values.map((row, index) => ({ x: index, y: row[1] }));
+  const labels = station.values.map((row, index) => [0, 2, 4, 6, 8, 11].includes(index) ? row[0].slice(2, 7).replace("-", ".") : "");
+  $("#hero-chart").innerHTML = chartMarkup(data, { labels });
+  $("#hero-latest").textContent = fmt(station.values[station.values.length - 1][1]);
+  $("#hero-date").textContent = `${station.values[station.values.length - 1][0]} 채수값 · 서울시 일반측정망`;
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+async function loadObservations() {
+  try {
+    const response = await fetch("./observations.json", { cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const payload = await response.json();
+    if (!Array.isArray(payload.stations) || payload.stations.length === 0) throw new Error("자료 형식 오류");
+    stations = Object.fromEntries(payload.stations.map(site => [site.id, {
+      riverId: site.riverId,
+      river: site.river,
+      station: site.station,
+      values: site.observations.map(row => [row.date, row.bod, row.toc, row.do])
+    }]));
+    const rivers = [...new Map(payload.stations.map(site => [site.riverId, site.river])).entries()];
+    $("#river-select").replaceChildren(...rivers.map(([id, name]) => new Option(name, id)));
+    $("#data-period").textContent = `${payload.periodStart.replace("-", ".")} — ${payload.periodEnd.replace("-", ".")}`;
+    $("#source-retrieved").textContent = new Date(payload.retrievedAt).toLocaleDateString("ko-KR", { timeZone: "Asia/Seoul" });
+    updateStations();
+    renderHeroChart();
+  } catch (error) {
+    $("#data-banner-title").textContent = "관측자료를 불러오지 못했습니다";
+    $("#data-banner-body").textContent = "잠시 후 다시 열어 주세요. 원자료는 서울시 물순환정보 공개시스템에서 확인할 수 있습니다.";
+    $("#river-select").disabled = true;
+    $("#station-select").disabled = true;
+    $("#indicator-select").disabled = true;
+    updateData();
+    console.error("Water Check 관측자료 로드 실패", error);
+  }
+}
+
+document.addEventListener("DOMContentLoaded", async () => {
   window.addEventListener("hashchange", navigate);
   $("#menu-toggle").addEventListener("click", () => {
     const nav = $("#mobile-nav"); nav.hidden = !nav.hidden;
@@ -233,5 +260,6 @@ document.addEventListener("DOMContentLoaded", () => {
     const next = (current + (event.key === "ArrowRight" ? 1 : 2)) % 3;
     selectGuide(keys[next]); $(`#tab-${keys[next]}`).focus(); event.preventDefault();
   });
-  renderHeroChart(); updateStations(); selectGuide("bod"); bindSimulation(); navigate();
+  selectGuide("bod"); bindSimulation(); navigate();
+  await loadObservations();
 });
